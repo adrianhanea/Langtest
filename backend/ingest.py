@@ -1,27 +1,38 @@
 """Load html from files, clean up, split, ingest into Weaviate."""
 
+import json
 import logging
 import os
 import re
 from typing import Optional
+from dotenv import load_dotenv
 
-import weaviate
+# Load environment variables from .env file
+load_dotenv()
+
 from bs4 import BeautifulSoup, SoupStrainer
-from langchain.document_loaders import SitemapLoader
+from langchain_community.document_loaders import SitemapLoader
 from langchain.indexes import SQLRecordManager, index
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_weaviate import WeaviateVectorStore
 
-from backend.constants import WEAVIATE_GENERAL_GUIDES_AND_TUTORIALS_INDEX_NAME
+from backend.constants import (
+    OLLAMA_BASE_EMBEDDING_DOCS_URL,
+    OLLAMA_BASE_URL,
+    WEAVIATE_GENERAL_GUIDES_AND_TUTORIALS_INDEX_NAME,
+)
 from backend.embeddings import get_embeddings_model
 from backend.parser import langchain_docs_extractor
+from backend.utils import get_weaviate_client
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-WEAVIATE_URL = os.environ["WEAVIATE_URL"]
-WEAVIATE_API_KEY = os.environ["WEAVIATE_API_KEY"]
 RECORD_MANAGER_DB_URL = os.environ["RECORD_MANAGER_DB_URL"]
+WEAVIATE_URL = os.environ.get("WEAVIATE_URL")
+WEAVIATE_GRPC_URL = os.environ.get("WEAVIATE_GRPC_URL")
+
+WEAVIATE_API_KEY = os.environ.get("WEAVIATE_API_KEY")
 
 
 def metadata_extractor(
@@ -37,9 +48,9 @@ def metadata_extractor(
     return {
         "source": meta["loc"],
         "title": title,
-        "description": description_element.get("content", "")
-        if description_element
-        else "",
+        "description": (
+            description_element.get("content", "") if description_element else ""
+        ),
         "language": html_element.get("lang", "") if html_element else "",
         **meta,
     }
@@ -90,7 +101,7 @@ def load_langchain_js_docs():
             )
         },
         meta_function=metadata_extractor,
-        filter_urls=["https://js.langchain.com/docs/"],
+        filter_urls=["https://js.langchain.com/docs/concepts"],
     ).load()
 
 
@@ -105,24 +116,31 @@ def load_aggregated_docs_site():
             )
         },
         meta_function=metadata_extractor,
+        filter_urls=[
+            "https://docs.langchain.com/oss/javascript/langchain/mcp",
+            "https://docs.langchain.com/oss/javascript/langchain/agents",
+            "https://docs.langchain.com/oss/javascript/langchain/context-engineering",
+        ],
     ).load()
 
 
-def ingest_general_guides_and_tutorials():
-    langchain_python_docs = load_langchain_python_docs()
-    langchain_js_docs = load_langchain_js_docs()
+def ingest_general_guides_and_tutorials():  # test with just js docs
+    # langchain_python_docs = load_langchain_python_docs()
+    # langchain_js_docs = load_langchain_js_docs()
     aggregated_site_docs = load_aggregated_docs_site()
-    return langchain_python_docs + langchain_js_docs + aggregated_site_docs
+    return aggregated_site_docs  # + langchain_js_docs
 
 
 def ingest_docs():
+    # Larger chunks for nomic-embed-text (2K token context window)
+    # 4000 chars ≈ 1000-1300 tokens, well within the 2K limit
     text_splitter = RecursiveCharacterTextSplitter(chunk_size=4000, chunk_overlap=200)
-    embedding = get_embeddings_model()
+    embedding = get_embeddings_model(base_url=OLLAMA_BASE_EMBEDDING_DOCS_URL)
 
-    with weaviate.connect_to_weaviate_cloud(
-        cluster_url=WEAVIATE_URL,
-        auth_credentials=weaviate.classes.init.Auth.api_key(WEAVIATE_API_KEY),
-        skip_init_checks=True,
+    with get_weaviate_client(
+        weaviate_url=WEAVIATE_URL,
+        weaviate_grpc_url=WEAVIATE_GRPC_URL,
+        weaviate_api_key=WEAVIATE_API_KEY,
     ) as weaviate_client:
         # General Guides and Tutorials
         general_guides_and_tutorials_vectorstore = WeaviateVectorStore(
@@ -138,12 +156,66 @@ def ingest_docs():
         )
         record_manager.create_schema()
         general_guides_and_tutorials_docs = ingest_general_guides_and_tutorials()
+
+        print(f"General Guides and Tutorials docs: {general_guides_and_tutorials_docs}")
+
+        # Write raw documents to JSON file for inspection
+        raw_docs_data = [
+            {
+                "page_content": doc.page_content,
+                "metadata": doc.metadata,
+                "type": doc.type if hasattr(doc, "type") else "Document",
+            }
+            for doc in general_guides_and_tutorials_docs
+        ]
+
+        raw_docs_file_path = os.path.join(
+            os.path.dirname(__file__), "..", "raw_docs.json"
+        )
+        with open(raw_docs_file_path, "w", encoding="utf-8") as f:
+            json.dump(raw_docs_data, f, indent=2, ensure_ascii=False)
+        logger.info(f"Wrote {len(raw_docs_data)} raw documents to raw_docs.json")
+
         docs_transformed = text_splitter.split_documents(
             general_guides_and_tutorials_docs
         )
         docs_transformed = [
             doc for doc in docs_transformed if len(doc.page_content) > 10
         ]
+
+        # Write transformed chunks to JSON file for inspection
+        chunks_data = []
+        for doc in docs_transformed:
+            doc_dict = {
+                "page_content": doc.page_content,
+                "metadata": doc.metadata,
+                "type": doc.type if hasattr(doc, "type") else "Document",
+            }
+            # Add any additional fields that might exist
+            for attr in dir(doc):
+                if not attr.startswith("_") and attr not in [
+                    "page_content",
+                    "metadata",
+                    "type",
+                ]:
+                    try:
+                        value = getattr(doc, attr)
+                        if not callable(value):
+                            # Try to serialize the value, convert to string if not serializable
+                            try:
+                                json.dumps(value)
+                                doc_dict[attr] = value
+                            except (TypeError, ValueError):
+                                # Skip non-serializable objects like FieldInfo
+                                pass
+                    except Exception:
+                        pass
+            chunks_data.append(doc_dict)
+
+        chunks_file_path = os.path.join(os.path.dirname(__file__), "..", "chunks.json")
+        with open(chunks_file_path, "w", encoding="utf-8") as f:
+            json.dump(chunks_data, f, indent=2, ensure_ascii=False)
+        logger.info(f"Wrote {len(chunks_data)} chunks to chunks.json")
 
         # We try to return 'source' and 'title' metadata when querying vector store and
         # Weaviate will error at query time if one of the attributes is missing from a
